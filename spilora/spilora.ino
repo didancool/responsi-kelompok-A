@@ -21,8 +21,8 @@ uint32_t lastTxWinDone = 0;
 // Helper mengubah kode state LoRa menjadi teks
 const char* getLoraStateName(uint8_t state) {
   switch (state) {
-    case 0: return "IDLE";
-    case 1: return "TX_WAIT";
+    case 0: return "FILL";
+    case 1: return "BURST";
     case 2: return "WAIT_ACK";
     default: return "UNKNOWN";
   }
@@ -58,6 +58,10 @@ void loop() {
   uint32_t retryBefore   = loraTxRetry;
   uint32_t ackRecvBefore = loraTxAckRecv;
   uint32_t ackBadBefore  = loraTxAckBad;
+  uint32_t staleBefore   = loraTxAckStale;
+  uint32_t holeBefore    = loraTxHoleCount;
+  uint32_t auxToBefore   = loraTxAuxTimeout;
+  uint32_t sessBefore    = loraTxSessionAbort;
 
   // Jalankan penerimaan SPI DMA dan pengiriman LoRa
   spiRx_step(&buf3);
@@ -96,24 +100,40 @@ void loop() {
 
   // --- 3. CEK PENGIRIMAN PAKET KE MODUL LORA E220 ---
   if (loraTxWritten > writtenBefore && Serial.availableForWrite() >= 80) {
-    Serial.printf("[LORA TX] Kirim paket ke-%lu (Seq: %u)\n",
-                  loraTxWritten, loraTxBase);
+    Serial.printf("[LORA TX] Kirim seq %u (base %u, total %lu)\n",
+                  loraTxLastSeq, loraTxBase, (unsigned long)loraTxWritten);
   }
 
   // --- 4. CEK JIKA TERJADI KIRIM ULANG (TIMEOUT ACK) ---
   if (loraTxRetry > retryBefore && Serial.availableForWrite() >= 80) {
-    Serial.printf("[LORA RETRY] Timeout ACK! Kirim ulang Seq: %u (Retry ke-%lu)\n",
-                  loraTxBase, loraTxRetry);
+    Serial.printf("[LORA RETRY] Timeout ACK! base %u (Retry ke-%lu)\n",
+                  loraTxBase, (unsigned long)loraTxRetry);
   }
 
   // --- 4b. CEK PENERIMAAN ACK ---
   if (loraTxAckRecv > ackRecvBefore && Serial.availableForWrite() >= 80) {
-    Serial.printf("[LORA ACK] Terima ACK Seq: %u | Mask: 0x%04X (Total:%lu)\n",
-                  loraTxBase, loraTxAckMask, loraTxAckRecv);
+    Serial.printf("[LORA ACK] base %u acked=0x%04X (Total:%lu)\n",
+                  loraTxBase, loraTxAckMask, (unsigned long)loraTxAckRecv);
   }
   if (loraTxAckBad > ackBadBefore && Serial.availableForWrite() >= 80) {
-    Serial.printf("[LORA ACK BAD] Frame RX dari LoRa gagal CRC/tidak cocok (Bad:%lu, RxB:%lu)\n",
-                  loraTxAckBad, loraTxRxBytes);
+    Serial.printf("[LORA ACK BAD] Frame RX dari LoRa gagal CRC/tipe (Bad:%lu, RxB:%lu)\n",
+                  (unsigned long)loraTxAckBad, (unsigned long)loraTxRxBytes);
+  }
+  if (loraTxAckStale > staleBefore && Serial.availableForWrite() >= 80) {
+    Serial.printf("[LORA STALE] ACK tidak cocok base=%u (Stale:%lu)\n",
+                  loraTxBase, (unsigned long)loraTxAckStale);
+  }
+  if (loraTxHoleCount > holeBefore && Serial.availableForWrite() >= 80) {
+    Serial.printf("[LORA HOLE] base=%u missing=0x%04X (Holes:%lu)\n",
+                  loraTxBase, loraTxHoleMask, (unsigned long)loraTxHoleCount);
+  }
+  if (loraTxAuxTimeout > auxToBefore && Serial.availableForWrite() >= 80) {
+    Serial.printf("[LORA AUXTO] base=%u AUX tidak HIGH (Count:%lu)\n",
+                  loraTxBase, (unsigned long)loraTxAuxTimeout);
+  }
+  if (loraTxSessionAbort > sessBefore && Serial.availableForWrite() >= 80) {
+    Serial.printf("[LORA SESABORT] base=%u sesi baru (Count:%lu)\n",
+                  loraTxBase, (unsigned long)loraTxSessionAbort);
   }
 
   // --- 5. HEARTBEAT STATUS TIAP 1 DETIK ---
@@ -131,18 +151,22 @@ void loop() {
     lastTxRetry   = loraTxRetry;
     lastTxWinDone = loraTxWinDone;
 
-    Serial.printf("[STAT] Buf:%3u/%d (%s) | SPI_In:%lu | LoRa:%-8s (Seq:%u, Mask:0x%04X, AUX:%s) | TX:%lu (+%lu) | Retry:%lu (+%lu) | Done:%lu (+%lu) | Ack:%lu/%lu RxB:%lu\n",
+    Serial.printf("[STAT] Buf:%3u/%d (%s) | SPI_In:%lu | LoRa:%-8s base:%u P:%04X A:%04X E:%04X AUX:%s | TX:%lu (+%lu) Retry:%lu (+%lu) Done:%lu (+%lu) Ack:%lu Stale:%lu Bad:%lu AuxTO:%lu Hole:%lu Stall:%lums\n",
                   buf3.count(),
                   RB_SIZE,
                   spiReadyHigh ? "FULL/HOLD" : "READY",
-                  totalSpiRx,
+                  (unsigned long)totalSpiRx,
                   getLoraStateName(loraTxState),
-                  loraTxBase,
-                  loraTxAckMask,
+                  (unsigned)loraTxBase,
+                  (unsigned)loraTxPresent,
+                  (unsigned)loraTxAckMask,
+                  (unsigned)loraTxExpected,
                   loraAuxHigh ? "IDLE" : "BUSY",
-                  loraTxWritten, deltaWritten,
-                  loraTxRetry, deltaRetry,
-                  loraTxWinDone, deltaWin,
-                  loraTxAckRecv, loraTxAckBad, loraTxRxBytes);
+                  (unsigned long)loraTxWritten, (unsigned long)deltaWritten,
+                  (unsigned long)loraTxRetry, (unsigned long)deltaRetry,
+                  (unsigned long)loraTxWinDone, (unsigned long)deltaWin,
+                  (unsigned long)loraTxAckRecv, (unsigned long)loraTxAckStale,
+                  (unsigned long)loraTxAckBad, (unsigned long)loraTxAuxTimeout,
+                  (unsigned long)loraTxHoleCount, (unsigned long)loraTxFillStallMax);
   }
 }

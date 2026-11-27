@@ -58,13 +58,17 @@ void loop() {
 #if LORA_DEBUG
   static uint32_t lastStat = 0;
   if (millis() - lastStat >= 2000) {
-    char s[160];
+    char s[224];
     int len = snprintf(s, sizeof(s),
-      "[ESP] rx=%lu ok=%lu bad=%lu ack=%lu base=%u mask=0x%04X antre=%u aux=%d cfg=%d\n",
+      "[ESP] rx=%lu ok=%lu uniq=%lu dup=%lu full=%lu old=%lu bad=%lu ack=%lu part=%lu idle=%lu auxF=%lu base=%u mask=0x%04X antre=%u aux=%d cfg=%d\n",
       (unsigned long)loraStats.rxBytes, (unsigned long)loraStats.okFrames,
+      (unsigned long)loraStats.uniqFrames, (unsigned long)loraStats.dupFrames,
+      (unsigned long)loraStats.fullDrops, (unsigned long)loraStats.oldFrames,
       (unsigned long)loraStats.badFrames, (unsigned long)loraStats.acksSent,
-      loraStats.ackBase, loraStats.ackMask, buf4.count(), digitalRead(LORA_AUX_PIN),
-      loraStats.cfgOk ? 1 : 0);
+      (unsigned long)loraStats.partialAcks, (unsigned long)loraStats.idleAcks,
+      (unsigned long)loraStats.auxForced,
+      (unsigned)loraStats.ackBase, (unsigned)loraStats.ackMask,
+      (unsigned)buf4.count(), digitalRead(LORA_AUX_PIN), loraStats.cfgOk ? 1 : 0);
     if (Serial.availableForWrite() >= len) {
       Serial.write((const uint8_t*)s, len);
       lastStat = millis();

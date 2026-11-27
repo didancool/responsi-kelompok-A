@@ -133,24 +133,49 @@ struct LoraFrameParser {
 };
 
 // ---------------------------------------------------------------
-// BAGIAN 1: STOP-AND-WAIT SENDER (ESP32-3)
-// Kirim 1 paket -> tunggu E220 selesai TX (AUX HIGH) -> tunggu ACK -> lanjut.
-// State: 0 IDLE, 1 TX_WAIT, 2 WAIT_ACK.
+// BAGIAN 1: SELECTIVE REPEAT WINDOW-16 (ESP32-3)
+// Satu window = 16 slot (base kelipatan 16). Semua frame dalam window
+// dikirim berurutan (paced oleh AUX), receiver membalas SATU ACK_MASK
+// 16-bit. Hanya frame yang belum di-ACK yang dikirim ulang, sehingga
+// satu ACK meng-cover 16 frame dan udara tidak terbuang menunggu ACK.
+// State: 0 FILL, 1 BURST, 2 WAIT_ACK.
 // ---------------------------------------------------------------
-#define LORA_ACK_TIMEOUT_MS   3500  // Timeout ACK cukup longgar untuk RF + turnaround receiver
-#define LORA_AUX_WAIT_MAX_MS  5000  // Batas aman menunggu AUX HIGH setelah kirim UART
+#define LORA_WIN_SLOTS        16
+#define LORA_FILL_BATCH        8    // frame maksimum di-pop per panggilan loop
+#define LORA_ACK_TIMEOUT_MS  1200   // jaring terakhir; ACK parsial memicu retransmisi lebih cepat
+#define LORA_AUX_MAX_MS      2500   // batas tunggu AUX per frame (aman sampai air rate 2.4k)
 
 // Statistik sender (untuk diagnosis lewat sketch ESP32-3)
 static uint32_t loraTxWritten = 0, loraTxRetry = 0, loraTxWinDone = 0;
 static uint32_t loraTxRxBytes = 0, loraTxAckRecv = 0, loraTxAckBad = 0;
+static uint32_t loraTxAckStale = 0, loraTxHoleCount = 0, loraTxAuxTimeout = 0;
+static uint32_t loraTxSessionAbort = 0, loraTxBadWindow = 0, loraTxUpDup = 0;
+static uint32_t loraTxFillStallMax = 0;
+static uint16_t loraTxHoleMask = 0;
 static uint8_t  loraTxState = 0;
-static uint16_t loraTxBase = 0, loraTxAckMask = 0;
+static uint16_t loraTxBase = 0, loraTxAckMask = 0, loraTxPresent = 0, loraTxExpected = 0;
+static uint16_t loraTxLastSeq = 0;
+
+// Bit yang wajib ada pada window yang mulai di `base`.
+// DATA seq base..total-1 ditambah EOF_FIN (seq == total).
+inline uint16_t loraExpectedMask(uint16_t base, uint16_t total) {
+  if (total < base) return 0;                          // defensif: jangan 0xFFFF saat underflow
+  uint32_t n = (uint32_t)total - (uint32_t)base + 1u;
+  if (n >= (uint32_t)LORA_WIN_SLOTS) return 0xFFFF;
+  return (uint16_t)((1u << n) - 1u);                   // n di [1,15], aman digeser
+}
+
+static DataFrame loraWin[LORA_WIN_SLOTS];
+static uint16_t loraAcked = 0, loraSent = 0;
+static uint16_t loraSid = 0, loraTotal = 0, loraLastDoneBase = 0xFFFF;
+static uint32_t loraTimer = 0, loraTxStartMs = 0, loraStallSince = 0;
 
 inline void loraTx_init(uint8_t airRate = LORA_AIR_62K5,
                         uint8_t channel = 0x48,
                         uint16_t addr   = 0x0000,
                         uint8_t txPower = LORA_PWR_22DBM) {
   loraHardwareInit(airRate, channel, addr, txPower);
+  loraStallSince = millis();
 }
 
 inline void loraTx_sendFrame(const DataFrame* p, uint32_t* lastWriteUs, uint32_t* txGuardUs, uint32_t* txStartMs) {
@@ -162,18 +187,16 @@ inline void loraTx_sendFrame(const DataFrame* p, uint32_t* lastWriteUs, uint32_t
   out[bodyLen + 1] = p->crc16 >> 8;
   Serial2.write(out, frameLen);                            // 1x write utuh agar tidak terpecah
   *lastWriteUs = micros();
-  // Tunggu UART selesai kirim (~87 us/byte @ 115200 bps) + jeda antar-frame E220 (>5 ms)
-  *txGuardUs = (uint32_t)frameLen * 95 + 5000;
+  // Cukup tunggu UART selesai (~87 us/byte @ 115200); pacing udara diatur pin AUX.
+  *txGuardUs = (uint32_t)frameLen * 10UL * 1000000UL / 115200UL + 3000UL;
   *txStartMs = millis();
   loraTxWritten++;
 }
 
 inline void loraTx_step(FrameRingBuffer* buf) {
-  static DataFrame cur;
-  static bool ackMatched = false;
-  static uint8_t state = 0;
-  static uint32_t timer = 0, lastWriteUs = 0, txGuardUs = 0, txStartMs = 0;
   static LoraFrameParser parser;
+  static uint32_t lastWriteUs = 0, txGuardUs = 0;
+  static uint16_t prevAcked = 0;
 
   // --- selalu baca ACK_MASK yang masuk ---
   {
@@ -183,16 +206,18 @@ inline void loraTx_step(FrameRingBuffer* buf) {
       loraTxRxBytes++;
       bool crcFailed = false;
       if (parser.feed((uint8_t)Serial2.read(), &a, true, &crcFailed)) {
-        if (state != 0 && a.pkt_type == 0x02 && a.payload_len == 2 && a.session_id == cur.session_id) {
-          uint16_t curBase = (cur.seq_num / 16) * 16;
-          uint8_t  curBit  = cur.seq_num % 16;
-          uint16_t mask    = (uint16_t)(a.payload[0] | (a.payload[1] << 8));
-          loraTxAckMask = mask;
-          if (a.seq_num == curBase && ((mask >> curBit) & 1)) {
-            ackMatched = true;
+        if (a.pkt_type == 0x02 && a.payload_len == 2) {
+          uint16_t m = (uint16_t)(a.payload[0] | (a.payload[1] << 8));
+          if (loraTxState != 0 && a.session_id == loraSid &&
+              a.total_chunks == loraTotal && a.seq_num == loraTxBase) {
+            prevAcked = loraAcked;
+            loraAcked = (uint16_t)(loraAcked | (uint16_t)(m & loraTxExpected));
+            loraTxAckMask = loraAcked;
             loraTxAckRecv++;
+          } else if (loraTxState != 0) {
+            loraTxAckStale++;              // ACK valid tapi base/sesi/total tidak cocok
           }
-        } else if (a.pkt_type != 0x02 || a.payload_len != 2) {
+        } else {
           loraTxAckBad++;
         }
       } else if (crcFailed) {
@@ -201,44 +226,120 @@ inline void loraTx_step(FrameRingBuffer* buf) {
     }
   }
 
-  if (state == 0) {                       // ---- IDLE: ambil 1 paket & kirim ----
-    if (!buf->isEmpty() &&
-        digitalRead(LORA_AUX_PIN) == HIGH &&
-        (micros() - lastWriteUs) >= txGuardUs) {
-      if (buf->pop(&cur)) {
-        ackMatched = false;
-        loraTx_sendFrame(&cur, &lastWriteUs, &txGuardUs, &txStartMs);
-        state = 1;
+  if (loraTxState == 0) {                   // ---------------- FILL ----------------
+    if (loraTxExpected == 0) {
+      if (buf->isEmpty()) {
+        uint32_t d = millis() - loraStallSince;
+        if (d > loraTxFillStallMax) loraTxFillStallMax = d;
+        return;
       }
+      DataFrame* h = &buf->slots[buf->tail];
+
+      if (h->pkt_type != 0x01 && h->pkt_type != 0x03) {
+        DataFrame t; buf->pop(&t); loraTxBadWindow++; return;
+      }
+      uint16_t nb = (uint16_t)((h->seq_num / LORA_WIN_SLOTS) * LORA_WIN_SLOTS);
+      if (nb == loraLastDoneBase && h->session_id == loraSid && h->total_chunks == loraTotal) {
+        DataFrame t; buf->pop(&t); loraTxUpDup++; return;    // duplikat window yang sudah selesai
+      }
+      uint16_t ne = loraExpectedMask(nb, h->total_chunks);
+      if (ne == 0) {                                          // frame cacat / di luar rentang
+        DataFrame t; buf->pop(&t); loraTxBadWindow++; return;
+      }
+      loraTxBase     = nb;
+      loraSid        = h->session_id;
+      loraTotal      = h->total_chunks;
+      loraTxExpected = ne;
+      loraTxPresent  = 0;
+      loraAcked = loraSent = 0;
+      prevAcked = 0;
+      loraStallSince = millis();
     }
 
-  } else if (state == 1) {                // ---- TX_WAIT: tunggu E220 selesai pancar ----
-    if (ackMatched) {
-      ackMatched = false;
-      loraTxWinDone++;
-      state = 0;
+    uint8_t filled = 0;
+    bool later = false;
+    while (filled < LORA_FILL_BATCH && !buf->isEmpty()) {
+      DataFrame* h = &buf->slots[buf->tail];
+      if (h->session_id != loraSid || h->total_chunks != loraTotal) { later = true; break; }
+      uint16_t b = (uint16_t)((h->seq_num / LORA_WIN_SLOTS) * LORA_WIN_SLOTS);
+      if (b != loraTxBase) {
+        if (b < loraTxBase) { DataFrame t; buf->pop(&t); loraTxUpDup++; continue; }
+        later = true; break;                                  // frame window berikutnya
+      }
+      uint8_t bit = (uint8_t)(h->seq_num & (LORA_WIN_SLOTS - 1));
+      buf->pop(&loraWin[bit]);
+      loraTxPresent = (uint16_t)(loraTxPresent | (uint16_t)(1u << bit));
+      filled++;
+      loraStallSince = millis();
+      if ((loraTxPresent & loraTxExpected) == loraTxExpected) break;
+    }
+
+    if ((loraTxPresent & loraTxExpected) == loraTxExpected) {
+      loraSent = loraAcked;
+      loraTxStartMs = millis();
+      loraTxState = 1;
+    } else if (later) {
+      // Frame window berikutnya sudah tiba sementara window ini bolong:
+      // lubang permanen di jalur upstream (SPI/UART), tidak bisa dipulihkan di sini.
+      loraTxHoleMask = (uint16_t)(loraTxExpected & (uint16_t)~loraTxPresent);
+      loraTxHoleCount++;
+      if (buf->slots[buf->tail].session_id != loraSid) loraTxSessionAbort++;
+      loraTxExpected = 0;
+      loraStallSince = millis();
     } else {
-      bool uartDone = (micros() - lastWriteUs) >= txGuardUs;
-      bool auxIdle  = (digitalRead(LORA_AUX_PIN) == HIGH);
-      if ((uartDone && auxIdle) || (millis() - txStartMs > LORA_AUX_WAIT_MAX_MS)) {
-        timer = millis();
-        state = 2;
-      }
+      uint32_t d = millis() - loraStallSince;                 // upstream lambat: tunggu, jangan buang
+      if (d > loraTxFillStallMax) loraTxFillStallMax = d;
     }
 
-  } else {                                // ---- WAIT_ACK: tunggu ACK paket aktif ----
-    if (ackMatched) {
-      ackMatched = false;
+  } else if (loraTxState == 1) {            // ---------------- BURST ----------------
+    uint16_t todo = (uint16_t)(loraTxPresent & loraTxExpected & (uint16_t)~loraSent);
+    if (todo == 0) {
+      loraTimer = millis();
+      loraTxState = 2;
+    } else if (digitalRead(LORA_AUX_PIN) == HIGH && (micros() - lastWriteUs) >= txGuardUs) {
+      uint8_t bit = 0;
+      while (((todo >> bit) & 1u) == 0) bit++;
+      loraTxLastSeq = (uint16_t)(loraTxBase + bit);
+      loraTx_sendFrame(&loraWin[bit], &lastWriteUs, &txGuardUs, &loraTxStartMs);
+      loraSent = (uint16_t)(loraSent | (uint16_t)(1u << bit));
+    } else if ((millis() - loraTxStartMs) > LORA_AUX_MAX_MS) {
+      loraTxAuxTimeout++;                    // AUX tidak pernah HIGH: jangan menggantung
+      loraTimer = millis();
+      loraTxState = 2;
+    }
+    if (!buf->isEmpty() &&
+        (buf->slots[buf->tail].session_id != loraSid || buf->slots[buf->tail].total_chunks != loraTotal)) {
+      loraTxSessionAbort++;
+      loraTxExpected = 0;
+      loraTxState = 0;
+    }
+
+  } else {                                   // ---------------- WAIT_ACK ----------------
+    if ((loraAcked & loraTxExpected) == loraTxExpected) {
       loraTxWinDone++;
-      state = 0;
-    } else if ((millis() - timer > LORA_ACK_TIMEOUT_MS) &&
+      loraLastDoneBase = loraTxBase;
+      loraTxExpected = 0;
+      loraTxPresent = 0;
+      loraAcked = loraSent = 0;
+      loraTxState = 0;
+    } else if (loraAcked != prevAcked) {
+      prevAcked = loraAcked;                 // ACK parsial: langsung kirim ulang yang bolong
+      loraSent = loraAcked;
+      loraTxStartMs = millis();
+      loraTxState = 1;
+    } else if ((millis() - loraTimer) > LORA_ACK_TIMEOUT_MS &&
                digitalRead(LORA_AUX_PIN) == HIGH &&
                (micros() - lastWriteUs) >= txGuardUs) {
-      loraTx_sendFrame(&cur, &lastWriteUs, &txGuardUs, &txStartMs);
       loraTxRetry++;
-      state = 1;
+      loraSent = loraAcked;
+      loraTxStartMs = millis();
+      loraTxState = 1;
+    }
+    if (!buf->isEmpty() &&
+        (buf->slots[buf->tail].session_id != loraSid || buf->slots[buf->tail].total_chunks != loraTotal)) {
+      loraTxSessionAbort++;
+      loraTxExpected = 0;
+      loraTxState = 0;
     }
   }
-  loraTxState = state;
-  loraTxBase = cur.seq_num;
 }
