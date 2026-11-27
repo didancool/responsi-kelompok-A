@@ -1,0 +1,14 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+
+# Arduino build output
+build/
+*.elf
+*.bin
+*.map
+
+# Editor / OS
+.vscode/
+.DS_Store
+Thumbs.db

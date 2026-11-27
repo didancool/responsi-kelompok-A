@@ -1,0 +1,148 @@
+#include "ProtocolContract.h"
+#include "SubtimC_SPI.h"
+#include "SubtimD_LoRa.h"
+
+// Konfigurasi modul LoRa E220 langsung dari main (harus sama dengan ESP32-4 Receiver)
+#define LORA_CFG_AIR_RATE  LORA_AIR_62K5   // 62.5 kbps (UART tetap 115200 bps)
+#define LORA_CFG_CHANNEL   0x48            // Channel 72 -> 922.125 MHz
+#define LORA_CFG_ADDR      0x0000          // ADDH/ADDL
+#define LORA_CFG_POWER     LORA_PWR_22DBM  // 22 dBm
+
+FrameRingBuffer buf3;
+
+// Variabel pemantauan & statistik
+uint32_t lastDebugMs   = 0;
+uint32_t totalSpiRx    = 0;
+uint32_t totalLoraPop  = 0;
+uint32_t lastTxWritten = 0;
+uint32_t lastTxRetry   = 0;
+uint32_t lastTxWinDone = 0;
+
+// Helper mengubah kode state LoRa menjadi teks
+const char* getLoraStateName(uint8_t state) {
+  switch (state) {
+    case 0: return "IDLE";
+    case 1: return "TX_WAIT";
+    case 2: return "WAIT_ACK";
+    default: return "UNKNOWN";
+  }
+}
+
+void setup() {
+  Serial.setTxBufferSize(2048);
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println("\n==========================================");
+  Serial.println("[BOOT] ESP32-3 (SPI Slave -> LoRa TX) Siap");
+  Serial.printf("[INFO] Kapasitas RingBuffer: %d slot\n", RB_SIZE);
+  Serial.printf("[INFO] Pin SPI  -> SCK:%d, MISO:%d, MOSI:%d, CS:%d, RDY:%d\n",
+                PIN_SPI_SCK, PIN_SPI_MISO, PIN_SPI_MOSI, PIN_SPI_CS, PIN_SPI_READY);
+  Serial.printf("[INFO] Pin LoRa -> RX:%d, TX:%d, M0:%d, M1:%d, AUX:%d\n",
+                LORA_RX_PIN, LORA_TX_PIN, LORA_M0_PIN, LORA_M1_PIN, LORA_AUX_PIN);
+  Serial.println("==========================================\n");
+
+  spiRx_init();
+  loraTx_init(LORA_CFG_AIR_RATE, LORA_CFG_CHANNEL, LORA_CFG_ADDR, LORA_CFG_POWER);
+  Serial.printf("[INFO] E220 cfg=%s rlen=%u reg0=0x%02X ch=0x%02X aux=%d\n",
+                loraCfgOk ? "OK" : "FAIL",
+                loraCfgRespLen, loraCfgReg0, loraCfgChan,
+                digitalRead(LORA_AUX_PIN));
+}
+
+void loop() {
+  // Catat posisi head & tail serta counter transmisi LoRa sebelum step dijalankan
+  uint8_t  headBefore    = buf3.head;
+  uint8_t  tailBefore    = buf3.tail;
+  uint32_t writtenBefore = loraTxWritten;
+  uint32_t retryBefore   = loraTxRetry;
+  uint32_t ackRecvBefore = loraTxAckRecv;
+  uint32_t ackBadBefore  = loraTxAckBad;
+
+  // Jalankan penerimaan SPI DMA dan pengiriman LoRa
+  spiRx_step(&buf3);
+  loraTx_step(&buf3);
+
+  uint8_t headAfter = buf3.head;
+  uint8_t tailAfter = buf3.tail;
+
+  // --- 1. CEK TERIMA DATA DARI SPI (head bergeser maju) ---
+  if (headAfter != headBefore) {
+    uint8_t pushed = (headAfter - headBefore) & (RB_SIZE - 1);
+    totalSpiRx += pushed;
+
+    uint8_t rxIdx = (headAfter - 1) & (RB_SIZE - 1);
+    DataFrame* f = &buf3.slots[rxIdx];
+
+    if (Serial.availableForWrite() >= 100) {
+      Serial.printf("[SPI RX]  Terima <- Tipe: 0x%02X | SID: %u | Seq: %u/%u | Len: %u B | Buf: %u/%d\n",
+                    f->pkt_type, f->session_id, f->seq_num, f->total_chunks,
+                    f->payload_len, buf3.count(), RB_SIZE);
+    }
+  }
+
+  // --- 2. CEK DATA DIAMBIL OLEH WINDOW LORA (tail bergeser maju) ---
+  if (tailAfter != tailBefore) {
+    uint8_t popped = (tailAfter - tailBefore) & (RB_SIZE - 1);
+    totalLoraPop += popped;
+
+    DataFrame* f = &buf3.slots[tailBefore];
+    if (Serial.availableForWrite() >= 100) {
+      Serial.printf("[LORA IN] Antre  -> Tipe: 0x%02X | SID: %u | Seq: %u/%u | State: %s\n",
+                    f->pkt_type, f->session_id, f->seq_num, f->total_chunks,
+                    getLoraStateName(loraTxState));
+    }
+  }
+
+  // --- 3. CEK PENGIRIMAN PAKET KE MODUL LORA E220 ---
+  if (loraTxWritten > writtenBefore && Serial.availableForWrite() >= 80) {
+    Serial.printf("[LORA TX] Kirim paket ke-%lu (Seq: %u)\n",
+                  loraTxWritten, loraTxBase);
+  }
+
+  // --- 4. CEK JIKA TERJADI KIRIM ULANG (TIMEOUT ACK) ---
+  if (loraTxRetry > retryBefore && Serial.availableForWrite() >= 80) {
+    Serial.printf("[LORA RETRY] Timeout ACK! Kirim ulang Seq: %u (Retry ke-%lu)\n",
+                  loraTxBase, loraTxRetry);
+  }
+
+  // --- 4b. CEK PENERIMAAN ACK ---
+  if (loraTxAckRecv > ackRecvBefore && Serial.availableForWrite() >= 80) {
+    Serial.printf("[LORA ACK] Terima ACK Seq: %u | Mask: 0x%04X (Total:%lu)\n",
+                  loraTxBase, loraTxAckMask, loraTxAckRecv);
+  }
+  if (loraTxAckBad > ackBadBefore && Serial.availableForWrite() >= 80) {
+    Serial.printf("[LORA ACK BAD] Frame RX dari LoRa gagal CRC/tidak cocok (Bad:%lu, RxB:%lu)\n",
+                  loraTxAckBad, loraTxRxBytes);
+  }
+
+  // --- 5. HEARTBEAT STATUS TIAP 1 DETIK ---
+  if (millis() - lastDebugMs >= 1000) {
+    lastDebugMs = millis();
+
+    bool spiReadyHigh = (digitalRead(PIN_SPI_READY) == HIGH);
+    bool loraAuxHigh  = (digitalRead(LORA_AUX_PIN) == HIGH);
+
+    uint32_t deltaWritten = loraTxWritten - lastTxWritten;
+    uint32_t deltaRetry   = loraTxRetry   - lastTxRetry;
+    uint32_t deltaWin     = loraTxWinDone - lastTxWinDone;
+
+    lastTxWritten = loraTxWritten;
+    lastTxRetry   = loraTxRetry;
+    lastTxWinDone = loraTxWinDone;
+
+    Serial.printf("[STAT] Buf:%3u/%d (%s) | SPI_In:%lu | LoRa:%-8s (Seq:%u, Mask:0x%04X, AUX:%s) | TX:%lu (+%lu) | Retry:%lu (+%lu) | Done:%lu (+%lu) | Ack:%lu/%lu RxB:%lu\n",
+                  buf3.count(),
+                  RB_SIZE,
+                  spiReadyHigh ? "FULL/HOLD" : "READY",
+                  totalSpiRx,
+                  getLoraStateName(loraTxState),
+                  loraTxBase,
+                  loraTxAckMask,
+                  loraAuxHigh ? "IDLE" : "BUSY",
+                  loraTxWritten, deltaWritten,
+                  loraTxRetry, deltaRetry,
+                  loraTxWinDone, deltaWin,
+                  loraTxAckRecv, loraTxAckBad, loraTxRxBytes);
+  }
+}
