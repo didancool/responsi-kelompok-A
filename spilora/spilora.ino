@@ -6,7 +6,7 @@
 // 0 = produksi: frame masuk lewat SPI dari ESP32-2
 // 1 = uji: frame masuk lewat USB Serial, dikirim oleh tools/lora_tester.py
 #ifndef LORA_TEST_USB
-#define LORA_TEST_USB 0
+#define LORA_TEST_USB 1
 #endif
 
 // Konfigurasi modul LoRa E220 langsung dari main (harus sama dengan ESP32-4 Receiver)
@@ -42,6 +42,7 @@ const char* getLoraStateName(uint8_t state) {
 static LoraFrameParser usbParser;
 static DataFrame        usbPending;
 static bool             usbHasPending = false;
+static uint32_t         usbBytes = 0, usbFrames = 0, usbBad = 0;
 
 inline void loraTestUsb_step(FrameRingBuffer* buf) {
   if (usbHasPending) {
@@ -53,10 +54,15 @@ inline void loraTestUsb_step(FrameRingBuffer* buf) {
 
   int n = 0;
   while (Serial.available() && n++ < 256) {
+    uint8_t b = (uint8_t)Serial.read();
+    usbBytes++;
     bool crcFailed = false;
-    if (usbParser.feed((uint8_t)Serial.read(), &usbPending, true, &crcFailed)) {
+    if (usbParser.feed(b, &usbPending, true, &crcFailed)) {
+      usbFrames++;
       if (!buf->push(&usbPending)) { usbHasPending = true; return; }
       Serial.write((uint8_t)0x06);
+    } else if (crcFailed) {
+      usbBad++;
     }
   }
 }
@@ -72,6 +78,11 @@ void setup() {
 
   Serial.println("\n==========================================");
   Serial.println("[BOOT] ESP32-3 (SPI Slave -> LoRa TX) Siap");
+#if LORA_TEST_USB
+  Serial.println("[INFO] MODE UJI: frame masuk lewat USB (SPI tidak dipakai)");
+#else
+  Serial.println("[INFO] MODE PRODUKSI: frame masuk lewat SPI");
+#endif
   Serial.printf("[INFO] Kapasitas RingBuffer: %d slot\n", RB_SIZE);
   Serial.printf("[INFO] Pin SPI  -> SCK:%d, MISO:%d, MOSI:%d, CS:%d, RDY:%d\n",
                 PIN_SPI_SCK, PIN_SPI_MISO, PIN_SPI_MOSI, PIN_SPI_CS, PIN_SPI_READY);
@@ -211,5 +222,11 @@ void loop() {
                   (unsigned long)loraTxAckRecv, (unsigned long)loraTxAckStale,
                   (unsigned long)loraTxAckBad, (unsigned long)loraTxAuxTimeout,
                   (unsigned long)loraTxHoleCount, (unsigned long)loraTxFillStallMax);
+
+#if LORA_TEST_USB
+    Serial.printf("[USB] rx=%lu frame=%lu bad=%lu buf=%u\n",
+                  (unsigned long)usbBytes, (unsigned long)usbFrames,
+                  (unsigned long)usbBad, buf3.count());
+#endif
   }
 }

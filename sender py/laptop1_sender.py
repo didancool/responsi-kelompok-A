@@ -33,7 +33,7 @@ def send_and_wait_ack(ws, packet_type, session, sequence, total, payload):
 
 def main():
     parser = argparse.ArgumentParser(description="Kirim gambar ke ESP32-1")
-    parser.add_argument("gambar", type=Path, help="lokasi file gambar")
+    parser.add_argument("hasil", type=Path, help="lokasi file gambar")
     parser.add_argument("--url", default=DEFAULT_URL, help="alamat WebSocket ESP32-1")
     args = parser.parse_args()
 
