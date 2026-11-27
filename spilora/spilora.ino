@@ -2,6 +2,13 @@
 #include "SubtimC_SPI.h"
 #include "SubtimD_LoRa.h"
 
+// Mode uji hop LoRa saja (tanpa ESP32-1/2 dan tanpa SPI).
+// 0 = produksi: frame masuk lewat SPI dari ESP32-2
+// 1 = uji: frame masuk lewat USB Serial, dikirim oleh tools/lora_tester.py
+#ifndef LORA_TEST_USB
+#define LORA_TEST_USB 0
+#endif
+
 // Konfigurasi modul LoRa E220 langsung dari main (harus sama dengan ESP32-4 Receiver)
 #define LORA_CFG_AIR_RATE  LORA_AIR_62K5   // 62.5 kbps (UART tetap 115200 bps)
 #define LORA_CFG_CHANNEL   0x48            // Channel 72 -> 922.125 MHz
@@ -28,8 +35,38 @@ const char* getLoraStateName(uint8_t state) {
   }
 }
 
+#if LORA_TEST_USB
+// Sumber frame pengganti SPI: terima frame wire dari USB dan ACK 1 byte (0x06)
+// setelah frame benar-benar masuk antrean. Tanpa ACK = antrean penuh, sehingga
+// pengirim di Python ikut menahan laju (backpressure) dan tidak ada frame hilang.
+static LoraFrameParser usbParser;
+static DataFrame        usbPending;
+static bool             usbHasPending = false;
+
+inline void loraTestUsb_step(FrameRingBuffer* buf) {
+  if (usbHasPending) {
+    if (buf->isFull()) return;                    // tunggu sampai ada ruang
+    buf->push(&usbPending);
+    usbHasPending = false;
+    Serial.write((uint8_t)0x06);
+  }
+
+  int n = 0;
+  while (Serial.available() && n++ < 256) {
+    bool crcFailed = false;
+    if (usbParser.feed((uint8_t)Serial.read(), &usbPending, true, &crcFailed)) {
+      if (!buf->push(&usbPending)) { usbHasPending = true; return; }
+      Serial.write((uint8_t)0x06);
+    }
+  }
+}
+#endif
+
 void setup() {
   Serial.setTxBufferSize(2048);
+#if LORA_TEST_USB
+  Serial.setRxBufferSize(4096);   // wajib sebelum begin()
+#endif
   Serial.begin(115200);
   delay(500);
 
@@ -42,7 +79,9 @@ void setup() {
                 LORA_RX_PIN, LORA_TX_PIN, LORA_M0_PIN, LORA_M1_PIN, LORA_AUX_PIN);
   Serial.println("==========================================\n");
 
+#if !LORA_TEST_USB
   spiRx_init();
+#endif
   loraTx_init(LORA_CFG_AIR_RATE, LORA_CFG_CHANNEL, LORA_CFG_ADDR, LORA_CFG_POWER);
   Serial.printf("[INFO] E220 cfg=%s rlen=%u reg0=0x%02X ch=0x%02X aux=%d\n",
                 loraCfgOk ? "OK" : "FAIL",
@@ -63,8 +102,12 @@ void loop() {
   uint32_t auxToBefore   = loraTxAuxTimeout;
   uint32_t sessBefore    = loraTxSessionAbort;
 
-  // Jalankan penerimaan SPI DMA dan pengiriman LoRa
+  // Sumber frame (SPI saat produksi, USB saat uji) lalu pengiriman LoRa
+#if LORA_TEST_USB
+  loraTestUsb_step(&buf3);
+#else
   spiRx_step(&buf3);
+#endif
   loraTx_step(&buf3);
 
   uint8_t headAfter = buf3.head;

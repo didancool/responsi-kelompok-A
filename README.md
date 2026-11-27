@@ -36,6 +36,7 @@ Setiap hop menyimpan frame di ring buffer 128 slot sebelum diteruskan, sehingga 
 | `SubtimD_LoRa/SubtimD_LoRa/receiver/` | `laptop2_receiver.py` + contoh hasil |
 | `sender py/` | `laptop1_sender.py` + `hasil.jpg` (gambar uji 20.173 byte) |
 | `MASTERSPI/`, `SLAVESPI/` | Sketch uji SPI terpisah |
+| `tools/` | `lora_tester.py` — uji hop LoRa saja lewat USB, tanpa ESP32-1/2 |
 | `sender py.zip` | Arsip lama folder `sender py/` |
 
 ## Format paket
@@ -136,6 +137,27 @@ Kedua board (ESP32-3 dan ESP32-4) masuk mode konfigurasi saat `setup()`, menulis
 4. Hasil tersimpan sebagai `hasil_terima.jpg`. Script penerima memverifikasi SHA-256 dan akan gagal jika ada chunk yang hilang.
 
 > Jalankan `laptop2_receiver.py` **sebelum** transfer. Kalau port ESP32-4 tidak dibaca siapa pun, antrean 128 slot bisa penuh dan receiver berhenti meng-ACK frame baru.
+
+## Uji hop LoRa saja (tanpa ESP32-1/2)
+
+Untuk menguji **hanya** ESP32-3 → E220 → ESP32-4 tanpa merakit rantai penuh:
+
+1. Set `#define LORA_TEST_USB 1` di `spilora/spilora.ino`, lalu flash ESP32-3.
+   Di mode ini frame masuk lewat USB — bukan SPI — dan setiap frame yang masuk
+   antrean dibalas satu byte `0x06` sebagai backpressure.
+2. Flash ESP32-4 seperti biasa.
+3. Jalankan:
+
+   ```powershell
+   python tools/lora_tester.py --src COM3 --dst COM7 --file "sender py/hasil.jpg"
+   ```
+
+Frame dikirim ke ESP32-3 lewat USB (pengganti jalur SPI), dirakit kembali dari
+USB ESP32-4, lalu diverifikasi SHA-256. Tanpa `--dst`, script hanya mengirim
+selama `--duration` detik dan menampilkan log ESP32-3 — berguna untuk menguji
+sisi kirim saja.
+
+Kembalikan `LORA_TEST_USB` ke `0` sebelum board dipakai di rantai penuh.
 
 ## Membaca log
 
